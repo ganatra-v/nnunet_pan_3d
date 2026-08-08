@@ -8,7 +8,13 @@ from copy import deepcopy
 from datetime import datetime
 from time import time, sleep
 from typing import Tuple, Union, List
-
+import pydoc
+from time import time, sleep
+from typing import Tuple, Union, List
+from monai.losses import FocalLoss
+from nnunetv2.inference.predict_joint_cls import nnUNetPredictorwJointCls
+from sklearn.metrics import accuracy_score, precision_recall_fscore_support, classification_report
+# import time
 import numpy as np
 import torch
 from batchgenerators.dataloading.multi_threaded_augmenter import MultiThreadedAugmenter
@@ -47,6 +53,11 @@ except ImportError:
    from torch.cuda.amp import GradScaler  # torch < 2.3
    TORCH_HAS_OLD_GRADSCALER = True
 from torch.nn.parallel import DistributedDataParallel as DDP
+
+import torch.nn.functional as F
+from dynamic_network_architectures.architectures.unet import ResidualEncoderUNet
+from sklearn.metrics import accuracy_score, f1_score
+import wandb
 
 from nnunetv2.configuration import ANISO_THRESHOLD, default_num_processes
 from nnunetv2.evaluation.evaluate_predictions import compute_metrics_on_folder
@@ -150,13 +161,22 @@ class nnUNetTrainer(object):
                 if self.is_cascaded else None
 
         ### Some hyperparameters for you to fiddle with
-        self.initial_lr = 1e-2
+        self.initial_lr = 0.01
         self.weight_decay = 3e-5
-        self.oversample_foreground_percent = 0.33
-        self.probabilistic_oversampling = False
+        self.oversample_foreground_percent = 1.0
+        self.probabilistic_oversampling = True
+        if "subtype_props" in self.dataset_json:
+            subtype_props = self.dataset_json["subtype_props"]
+            sampling_probabilities = [1 / p for p in subtype_props]
+            sampling_probabilities_total = sum(sampling_probabilities)
+            self.sampling_probabilities = [p / sampling_probabilities_total for p in sampling_probabilities]
+        else:
+            self.sampling_probabilities = None
+            
+
         self.num_iterations_per_epoch = 250
         self.num_val_iterations_per_epoch = 50
-        self.num_epochs = 1000
+        self.num_epochs = 30
         self.current_epoch = 0
         self.enable_deep_supervision = True
 
@@ -276,6 +296,8 @@ class nnUNetTrainer(object):
         else:
             raise RuntimeError("You have called self.initialize even though the trainer was already initialized. "
                                "That should not happen.")
+
+        self.run = wandb.init(entity="nn_UNet", project="nnUNet_runs")
 
     def _do_i_compile(self):
         # new default: compile is enabled!
@@ -434,6 +456,9 @@ class nnUNetTrainer(object):
             self.oversample_foreground_percent = oversample_percent
 
     def _build_loss(self):
+        weights = [0.01, 0.2, 0.6, 0.3, 0.3]
+        weights = torch.tensor(weights, device=self.device)
+        # weights = None
         if self.label_manager.has_regions:
             loss = DC_and_BCE_loss({},
                                    {'batch_dice': self.configuration_manager.batch_dice,
@@ -701,12 +726,18 @@ class nnUNetTrainer(object):
                                                         ignore_label=self.label_manager.ignore_label)
 
         dataset_tr, dataset_val = self.get_tr_and_val_datasets()
+        # print(len(dataset_tr.load_case(dataset_tr.identifiers[0])))
+        sampling_probabilities = [self.sampling_probabilities[np.max(dataset_tr.load_case(i)[1]) - 2] for i in dataset_tr.identifiers] if self.sampling_probabilities is not None else None
+        sampling_probabilities_total_ = sum(sampling_probabilities) if sampling_probabilities is not None else None
+        if sampling_probabilities_total_ is not None:
+            sampling_probabilities = [p / sampling_probabilities_total_ for p in sampling_probabilities]
+
         dl_tr = nnUNetDataLoader(dataset_tr, self.batch_size,
                                  initial_patch_size,
                                  self.configuration_manager.patch_size,
                                  self.label_manager,
                                  oversample_foreground_percent=self.oversample_foreground_percent,
-                                 sampling_probabilities=None, pad_sides=None, transforms=tr_transforms,
+                                 sampling_probabilities=sampling_probabilities, pad_sides=None, transforms=tr_transforms,
                                  probabilistic_oversampling=self.probabilistic_oversampling)
         dl_val = nnUNetDataLoader(dataset_val, self.batch_size,
                                   self.configuration_manager.patch_size,
@@ -1004,6 +1035,7 @@ class nnUNetTrainer(object):
             sys.stdout = old_stdout
 
         empty_cache(self.device)
+        self.run.finish()        
         self.print_to_log_file("Training done.")
 
     def on_train_epoch_start(self):
@@ -1059,6 +1091,7 @@ class nnUNetTrainer(object):
             loss_here = np.mean(outputs['loss'])
 
         self.logger.log('train_losses', loss_here, self.current_epoch)
+        self.run.log({'train_loss': loss_here}, step=self.current_epoch)        
 
     def on_validation_epoch_start(self):
         self.network.eval()
@@ -1162,6 +1195,7 @@ class nnUNetTrainer(object):
         self.logger.log('mean_fg_dice', mean_fg_dice, self.current_epoch)
         self.logger.log('dice_per_class_or_region', global_dc_per_class, self.current_epoch)
         self.logger.log('val_losses', loss_here, self.current_epoch)
+        self.run.log({'val_loss': loss_here, 'mean_fg_dice': mean_fg_dice, 'pancreas_dice': global_dc_per_class[0], 'lesion_dice': global_dc_per_class[1]}, step=self.current_epoch)        
 
     def on_epoch_start(self):
         self.logger.log('epoch_start_timestamps', time(), self.current_epoch)
@@ -1182,9 +1216,9 @@ class nnUNetTrainer(object):
             self.save_checkpoint(join(self.output_folder, 'checkpoint_latest.pth'))
 
         # handle 'best' checkpointing. ema_fg_dice is computed by the logger and can be accessed like this
-        if self._best_ema is None or self.logger.get_value('ema_fg_dice', step=-1) > self._best_ema:
-            self._best_ema = self.logger.get_value('ema_fg_dice', step=-1)
-            self.print_to_log_file(f"Yayy! New best EMA pseudo Dice: {np.round(self._best_ema, decimals=4)}")
+        if self._best_ema is None or self.logger.get_value('mean_fg_dice', step=-1) > self._best_ema:
+            self._best_ema = self.logger.get_value('mean_fg_dice', step=-1)
+            self.print_to_log_file(f"Yayy! New best mean fg pseudo Dice: {np.round(self._best_ema, decimals=4)}")
             self.save_checkpoint(join(self.output_folder, 'checkpoint_best.pth'))
 
         if self.local_rank == 0:
@@ -1256,6 +1290,7 @@ class nnUNetTrainer(object):
                 self.grad_scaler.load_state_dict(checkpoint['grad_scaler_state'])
 
     def perform_actual_validation(self, save_probabilities: bool = False):
+        total_execution_time = 0
         self.set_deep_supervision_enabled(False)
         self.network.eval()
 
@@ -1269,7 +1304,7 @@ class nnUNetTrainer(object):
                                    "forward pass (where compile is triggered) already has deep supervision disabled. "
                                    "This is exactly what we need in perform_actual_validation")
 
-        predictor = nnUNetPredictor(tile_step_size=0.5, use_gaussian=True, use_mirroring=True,
+        predictor = nnUNetPredictor(tile_step_size=0.5, use_gaussian=True, use_mirroring=False,
                                     perform_everything_on_device=True, device=self.device, verbose=False,
                                     verbose_preprocessing=False, allow_tqdm=False)
         predictor.manual_initialization(self.network, self.plans_manager, self.configuration_manager, None,
@@ -1310,7 +1345,7 @@ class nnUNetTrainer(object):
                                                                allowed_num_queued=2)
 
                 self.print_to_log_file(f"predicting {k}")
-                data, _, seg_prev, properties = dataset_val.load_case(k)
+                data, _, seg_prev, properties, _ = dataset_val.load_case(k)
 
                 # we do [:] to convert blosc2 to numpy
                 data = data[:]
@@ -1326,8 +1361,11 @@ class nnUNetTrainer(object):
 
                 self.print_to_log_file(f'{k}, shape {data.shape}, rank {self.local_rank}')
                 output_filename_truncated = join(validation_output_folder, k)
-
+                start_time = time()
                 prediction = predictor.predict_sliding_window_return_logits(data)
+                end_time = time()
+                execution_time = end_time - start_time
+                total_execution_time += execution_time
                 prediction = prediction.cpu()
 
                 # this needs to go into background processes
@@ -1413,6 +1451,8 @@ class nnUNetTrainer(object):
 
         self.set_deep_supervision_enabled(True)
         compute_gaussian.cache_clear()
+        
+        print(f"Total execution time for validation: {total_execution_time} s")
 
     def run_training(self):
         self.on_train_start()
@@ -1436,3 +1476,577 @@ class nnUNetTrainer(object):
             self.on_epoch_end()
 
         self.on_train_end()
+
+
+class CrossAttentionPooling(nn.Module):
+    def __init__(self, embed_dim, query_num, num_classes, num_heads=4, dropout=0.0):
+            super(CrossAttentionPooling, self).__init__()
+            print(embed_dim, query_num, num_classes, num_heads, dropout)
+            self.embed_dim = embed_dim
+            self.num_classes = num_classes
+            self.query_num = query_num
+            
+            self.class_query = nn.Parameter(torch.randn(query_num, embed_dim))
+            
+            self.cross_attention = nn.MultiheadAttention(
+                embed_dim=embed_dim,
+                num_heads=num_heads,
+                dropout=dropout,
+                batch_first=False
+            )
+            
+            self.norm = nn.LayerNorm(embed_dim)
+            self.dropout = nn.Dropout(dropout)
+            self.classifier = nn.Linear(query_num * embed_dim, num_classes) 
+            
+            self._init_weights()
+
+    def _init_weights(self):
+            nn.init.xavier_uniform_(self.class_query)
+            nn.init.xavier_uniform_(self.classifier.weight)
+            nn.init.constant_(self.classifier.bias, 0)
+
+    def forward(self, x):
+        """
+        Args:
+            x: [B, D, H, W, L] 或 [B, D, H*W*L]
+        
+        Returns:
+            logits [B, num_classes]
+        """
+        batch_size = x.shape[0]
+        
+        if x.dim() == 5:  # [B, D, H, W, L]
+            x = x.flatten(2)  # [B, D, H*W*L]
+        
+        # [B, D, L] -> [L, B, D] (seq_len, batch, embed_dim)
+        # x = x.permute(2, 0, 1)  # [H*W*L, B, D]
+        
+        x = x.permute(2, 0, 1)  # [D, B, H*W*L]
+        
+        # [query_num, embed_dim] -> [query_num, B, D]
+        query = self.class_query.unsqueeze(1).repeat(1, batch_size, 1)  # [query_num, B, D]
+        
+        # print(x.shape, query.shape)
+        
+        # Cross Attention
+        attended, attention_weights = self.cross_attention(
+            query=query, 
+            key=x,        
+            value=x,      
+        )
+        
+        # attended: [query_num, B, D]
+        attended = self.norm(attended / np.sqrt(self.embed_dim))  # [query_num, B, D]
+        attended = self.dropout(attended)
+        
+        # [query_num, B, D] -> [B, query_num, D]
+        attended_permuted = attended.permute(1, 0, 2)
+        
+        # [B, query_num, D] -> [B, query_num * D]
+        attended_flatten = attended_permuted.flatten(1) 
+        
+        # [B, query_num * D] [B, num_classes]
+        # logits = self.classifier(attended_flatten)  # [B, num_classes]
+        
+        return attended_flatten  # [B, query_num * D]
+
+
+class nnUNetResEncMModel(ResidualEncoderUNet):
+    def __init__(self, *args, n_hidden_dim: int = 128, n_cls_output: int = 3, **kwargs):
+        super().__init__(*args, **kwargs)
+        out_channels = self.encoder.output_channels[-1]
+        self.avgpool = CrossAttentionPooling(embed_dim=out_channels, query_num=3, num_classes=n_cls_output, num_heads=1, dropout=0.5)        
+        
+        # for name, param in self.named_parameters():
+        #     if 'avgpool' in name:
+        #         param.requires_grad = True
+        #     else:
+        #         param.requires_grad = False
+
+        self.projector = nn.Sequential(
+            nn.Linear(self.encoder.output_channels[-1] * 3, n_hidden_dim),
+            nn.ReLU(),
+            nn.Linear(n_hidden_dim, n_hidden_dim),
+            nn.ReLU()
+        )
+        self.classifier = nn.Linear(n_hidden_dim, n_cls_output)
+    
+    def forward(self, x, return_cls = False):
+        skips = self.encoder(x)
+        seg_out = self.decoder(skips)
+        # print(len(seg_out), seg_out[0].shape)
+        # seg_out is B,N,
+        # cls_out = self.classifier(self.projector(cls_out))
+        if return_cls:
+            # seg_out_probs = F.softmax(seg_out[0], dim=1)
+            # cls_in = x * (1 - seg_out_probs[:, 0:1])  # Mask out background
+            # skips_cls = self.encoder(cls_in)
+            cls_out = self.avgpool(skips[-1])
+            cls_out = self.classifier(self.projector(cls_out))
+            return seg_out, cls_out
+        return seg_out
+
+class nnUNetTrainerwJointCls(nnUNetTrainer):
+    """
+    This trainer is used for training nnU-Net with an additional classification head. The classification head is used
+    to predict the tumour type (e.g. glioma vs meningioma) from the input image. The classification head is trained jointly with the 
+    segmentation head.
+    """
+    
+    # this is a custom version which uses the nnUNetResEncMModel which has a classification head. Although the best way to implement this would be incorporate in planning, but for now we will use a fixed architecture. 
+    @staticmethod
+    def build_network_architecture(plans_manager, configuration_manager, num_input_channels, num_output_channels, enable_deep_supervision = None, n_classes = 3, n_hidden_dim = 128):
+        architecture_kwargs = dict(**configuration_manager.network_arch_init_kwargs)
+        for ri in configuration_manager.network_arch_init_kwargs_req_import:
+            if architecture_kwargs[ri] is not None:
+                architecture_kwargs[ri] = pydoc.locate(architecture_kwargs[ri])
+
+        if enable_deep_supervision is not None:
+            architecture_kwargs['deep_supervision'] = enable_deep_supervision
+
+        network = nnUNetResEncMModel(
+            input_channels=num_input_channels,
+            num_classes=num_output_channels,
+            n_cls_output=n_classes,
+            n_hidden_dim=n_hidden_dim,
+            **architecture_kwargs
+        )
+        return network
+        
+
+    # TODO - finish
+    def train_step(self, batch: dict) -> dict:
+        weights = [0.4, 0.3, 0.3]
+        weights = torch.tensor(weights, device=self.device)
+        data = batch['data']
+        target = batch['target']
+        cls_target = batch['subtype'] 
+
+        data = data.to(self.device, non_blocking=True)
+        cls_target = cls_target.to(self.device, non_blocking=True)
+        if isinstance(target, list):
+            target = [i.to(self.device, non_blocking=True) for i in target]
+        else:
+            target = target.to(self.device, non_blocking=True)
+
+        self.optimizer.zero_grad(set_to_none=True)
+        # Autocast can be annoying
+        # If the device_type is 'cpu' then it's slow as heck and needs to be disabled.
+        # If the device_type is 'mps' then it will complain that mps is not implemented, even if enabled=False is set. Whyyyyyyy. (this is why we don't make use of enabled=False)
+        # So autocast will only be active if we have a cuda device.
+        with autocast(self.device.type, enabled=True) if self.device.type == 'cuda' else dummy_context():
+            seg_out, cls_out = self.network(data, return_cls=True)
+            # del data
+            seg_l = self.loss(seg_out, target)
+            #  only aggregate gradients from samples which have a lesion visible. This is to avoid the model learning to predict the lesion type from the background.
+            # lesion_present_mask = (target[0][:, ] > 1).any(dim=(1, 2, 3, 4))  
+            # print(lesion_present_mask)
+            # if lesion_present_mask.sum() > 0:
+                # cls_out = cls_out[lesion_present_mask]
+                # cls_target = cls_target[lesion_present_mask]
+            cls_lam = (1.01) ** (self.current_epoch - 5) if self.current_epoch > 5 else 0.0
+            cls_l = F.cross_entropy(cls_out, cls_target, weight=weights)
+            # l = cls_l
+            # seg_l = cls_l
+            l = seg_l + 0.1 * cls_l
+            
+        if self.grad_scaler is not None:
+            # print("Grad scaler is not None")
+            self.grad_scaler.scale(l).backward()
+            self.grad_scaler.unscale_(self.optimizer)
+            torch.nn.utils.clip_grad_norm_(self.network.parameters(), 12)
+            self.grad_scaler.step(self.optimizer)
+            self.grad_scaler.update()            
+        else:
+            l.backward()
+            torch.nn.utils.clip_grad_norm_(self.network.parameters(), 12)
+            self.optimizer.step()
+
+        return {'loss': l.detach().cpu().numpy(), 'seg_loss': seg_l.detach().cpu().numpy(), 'cls_loss': cls_l.detach().cpu().numpy()}
+    
+    def on_train_epoch_end(self, train_outputs):
+        super().on_train_epoch_end(train_outputs)
+        outputs = collate_outputs(train_outputs)
+        
+        if self.is_ddp:
+            losses_seg = [None for _ in range(dist.get_world_size())]
+            losses_cls = [None for _ in range(dist.get_world_size())]
+            dist.all_gather_object(losses_seg, outputs['seg_loss'])
+            dist.all_gather_object(losses_cls, outputs['cls_loss'])
+            loss_here = np.vstack(losses_seg).mean()
+        else:
+            seg_loss_here = np.mean(outputs['seg_loss'])
+            cls_loss_here = np.mean(outputs['cls_loss'])
+        print(f"Seg Loss: {seg_loss_here}, Cls Loss: {cls_loss_here}")
+        self.run.log({'train_losses/seg_loss': seg_loss_here, 'train_losses/cls_loss': cls_loss_here}, step=self.current_epoch)
+    
+    
+    
+    # TODO - Update loss function to include classification loss. This will require changes to the loss function and the training loop. Control proportion with a hyperparameter.
+    # This can likely be handled by overriding train_step without having to change the loss function itself. 
+    
+    # TODO = Update validation to include classification metrics.
+    def validation_step(self, batch: dict) -> dict:
+        weights = [0.42, 0.25, 0.33]
+        weights = torch.tensor(weights, device=self.device)
+
+        data = batch['data']
+        target = batch['target']
+        cls_target = batch['subtype']
+
+        data = data.to(self.device, non_blocking=True)
+        cls_target = cls_target.to(self.device, non_blocking=True)
+        if isinstance(target, list):
+            target = [i.to(self.device, non_blocking=True) for i in target]
+        else:
+            target = target.to(self.device, non_blocking=True)
+
+        # Autocast can be annoying
+        # If the device_type is 'cpu' then it's slow as heck and needs to be disabled.
+        # If the device_type is 'mps' then it will complain that mps is not implemented, even if enabled=False is set. Whyyyyyyy. (this is why we don't make use of enabled=False)
+        # So autocast will only be active if we have a cuda device.
+        with autocast(self.device.type, enabled=True) if self.device.type == 'cuda' else dummy_context():
+            seg_output, cls_output = self.network(data, return_cls=True)
+            # print(cls_output[:3])
+            del data
+            seg_l = self.loss(seg_output, target)
+            cls_lam = (1.01) ** (self.current_epoch - 5) if self.current_epoch > 5 else 0.0            
+            cls_l = F.cross_entropy(cls_output, cls_target, weight=weights)
+            l = seg_l + 0.1 * cls_l
+
+        # we only need the output with the highest output resolution (if DS enabled)
+        if self.enable_deep_supervision:
+            seg_output = seg_output[0]
+            target = target[0]
+
+        # the following is needed for online evaluation. Fake dice (green line)
+        axes = [0] + list(range(2, seg_output.ndim))
+
+        if self.label_manager.has_regions:
+            predicted_segmentation_onehot = (torch.sigmoid(seg_output) > 0.5).long()
+        else:
+            # no need for softmax
+            output_seg = seg_output.argmax(1)[:, None]
+            predicted_segmentation_onehot = torch.zeros(seg_output.shape, device=seg_output.device, dtype=torch.float16)
+            predicted_segmentation_onehot.scatter_(1, output_seg, 1)
+            del output_seg
+
+        if self.label_manager.has_ignore_label:
+            if not self.label_manager.has_regions:
+                mask = (target != self.label_manager.ignore_label).float()
+                # CAREFUL that you don't rely on target after this line!
+                target[target == self.label_manager.ignore_label] = 0
+            else:
+                if target.dtype == torch.bool:
+                    mask = ~target[:, -1:]
+                else:
+                    mask = 1 - target[:, -1:]
+                # CAREFUL that you don't rely on target after this line!
+                target = target[:, :-1]
+        else:
+            mask = None
+
+        tp, fp, fn, _ = get_tp_fp_fn_tn(predicted_segmentation_onehot, target, axes=axes, mask=mask)
+
+        tp_hard = tp.detach().cpu().numpy()
+        fp_hard = fp.detach().cpu().numpy()
+        fn_hard = fn.detach().cpu().numpy()
+        if not self.label_manager.has_regions:
+            # if we train with regions all segmentation heads predict some kind of foreground. In conventional
+            # (softmax training) there needs tobe one output for the background. We are not interested in the
+            # background Dice
+            # [1:] in order to remove background
+            tp_hard = tp_hard[1:]
+            fp_hard = fp_hard[1:]
+            fn_hard = fn_hard[1:]
+        
+        # eval classification metrics - TODO: replace the 3 by implementing classification in dataset.json
+        # find tp, fp, fn, tn for each class
+        tps, fps, fns, tns = [], [], [], []
+        # print(cls_output, cls_output.argmax(1), cls_target)
+        for cls in range(3):
+            tp_cls = ((cls_output.argmax(1) == cls) & (cls_target == cls)).sum().detach().cpu().numpy()
+            fp_cls = ((cls_output.argmax(1) == cls) & (cls_target != cls)).sum().detach().cpu().numpy()
+            fn_cls = ((cls_output.argmax(1) != cls) & (cls_target == cls)).sum().detach().cpu().numpy()
+            tn_cls = ((cls_output.argmax(1) != cls) & (cls_target != cls)).sum().detach().cpu().numpy()
+            tps.append(tp_cls)
+            fps.append(fp_cls)
+            fns.append(fn_cls)
+            tns.append(tn_cls)
+        
+        tps, fps, fns, tns = np.array(tps), np.array(fps), np.array(fns), np.array(tns)
+        return {'loss': l.detach().cpu().numpy(), 'seg_loss': seg_l.detach().cpu().numpy(), 'cls_loss': cls_l.detach().cpu().numpy(), 'tp_hard': tp_hard, 'fp_hard': fp_hard, 'fn_hard': fn_hard, 'tp_cls': tps, 'fp_cls': fps, 'fn_cls': fns, 'tn_cls': tns}
+    
+        
+    def on_validation_epoch_end(self, val_outputs):
+        # this takes care of segmentation metrics, we 
+        super().on_validation_epoch_end(val_outputs)
+        outputs_collated = collate_outputs(val_outputs)
+        # print(outputs_collated["tp_cls"].shape, outputs_collated["tp_cls"])
+        
+        tp_cls = np.sum(outputs_collated['tp_cls'], 0)
+        fp_cls = np.sum(outputs_collated['fp_cls'], 0)
+        fn_cls = np.sum(outputs_collated['fn_cls'], 0)
+        tn_cls = np.sum(outputs_collated['tn_cls'], 0)
+        
+        acc = (sum(tp_cls) + sum(tn_cls)) / (sum(tp_cls) + sum(tn_cls) + sum(fp_cls) + sum(fn_cls))
+        # print(f"Classification Accuracy: {acc}")
+        # self.logger.log('val_metrics/accuracy', acc, self.current_epoch)
+        self.run.log({'val_metrics/accuracy': acc}, step=self.current_epoch)
+        self.run.log({'val_losses/seg_loss': np.mean(outputs_collated['seg_loss']), 'val_losses/cls_loss': np.mean(outputs_collated['cls_loss'])}, step=self.current_epoch)
+        
+        # this can be implemented much better
+        precs = [tp_/(tp_ + fp_) if (tp_ + fp_) > 0 else 0 for tp_, fp_ in zip(tp_cls, fp_cls)]
+        recs = [tp_/(tp_ + fn_) if (tp_ + fn_) > 0 else 0 for tp_, fn_ in zip(tp_cls, fn_cls)]
+        f1s = [2 * p * r / (p + r) if (p + r) > 0 else 0 for p, r in zip(precs, recs)]
+        macro_prec = np.mean(precs)
+        macro_rec = np.mean(recs)
+        macro_f1 = np.mean(f1s)
+        
+        # print(f"Macro Precision: {macro_prec}, Macro Recall: {macro_rec}, Macro F1: {macro_f1}")
+        # print(f"Precision per class: {precs}, Recall per class: {recs}, F1 per class: {f1s}")
+        # self.logger.log('val_metrics/macro_recall', macro_rec, self.current_epoch)
+        # self.logger.log('val_metrics/macro_f1', macro_f1, self.current_epoch)
+        self.run.log({'val_metrics/macro_precision': macro_prec, 'val_metrics/macro_recall': macro_rec, 'val_metrics/macro_f1': macro_f1}, step=self.current_epoch)
+        
+        # self.logger.log('val_metrics/precision_per_class', precs, self.current_epoch)
+        # self.logger.log('val_metrics/recall_per_class', recs, self.current_epoch)
+        # self.logger.log('val_metrics/f1_per_class', f1s, self.current_epoch)
+        for i, (p, r, f1) in enumerate(zip(precs, recs, f1s)):
+            self.run.log({f'val_metrics/class_{i}_precision': p, f'val_metrics/class_{i}_recall': r, f'val_metrics/class_{i}_f1': f1}, step=self.current_epoch)
+    
+    
+    # def configure_optimizers(self):
+    #     cls_params = set(self.network.avgpool.parameters()).union(set(self.network.classifier.parameters())).union(set(self.network.projector.parameters()))
+    #     network_params = set(self.network.parameters())
+    #     remaining_params = list(network_params - cls_params)
+    #     optimizer = torch.optim.Adam([
+    #     {
+    #         "params": self.network.encoder.parameters(),
+    #         "lr": 1e-4,
+    #     },
+    #     {
+    #         "params": self.network.decoder.parameters(),
+    #         "lr": 1e-3,
+    #     },
+    #     {
+    #         "params": list(cls_params),
+    #         "lr": 1e-5,
+    #     }], weight_decay=self.weight_decay)
+    #     lr_scheduler = PolyLRScheduler(optimizer, self.initial_lr, self.num_epochs)
+    #     return optimizer, lr_scheduler
+    
+    # def _build_loss(self):
+    #     self.focal_loss = FocalLoss(to_onehot_y=True, gamma=2, alpha=None, reduction="mean")
+    #     loss = super()._build_loss()
+    #     return loss
+    
+    def perform_actual_validation(self, save_probabilities: bool = False):
+        # return super().perform_actual_validation(save_probabilities)
+        total_exec_time = 0
+        cls_preds = []
+        cls_gt = []
+        self.set_deep_supervision_enabled(False)
+        self.network.eval()
+
+        if self.is_ddp and self.batch_size == 1 and self.enable_deep_supervision and self._do_i_compile():
+            self.print_to_log_file("WARNING! batch size is 1 during training and torch.compile is enabled. If you "
+                                   "encounter crashes in validation then this is because torch.compile forgets "
+                                   "to trigger a recompilation of the model with deep supervision disabled. "
+                                   "This causes torch.flip to complain about getting a tuple as input. Just rerun the "
+                                   "validation with --val (exactly the same as before) and then it will work. "
+                                   "Why? Because --val triggers nnU-Net to ONLY run validation meaning that the first "
+                                   "forward pass (where compile is triggered) already has deep supervision disabled. "
+                                   "This is exactly what we need in perform_actual_validation")
+
+        predictor = nnUNetPredictorwJointCls(tile_step_size=0.5, use_gaussian=True, use_mirroring=False,
+                                    perform_everything_on_device=True, device=self.device, verbose=False,
+                                    verbose_preprocessing=False, allow_tqdm=False)
+        predictor.manual_initialization(self.network, self.plans_manager, self.configuration_manager, None,
+                                        self.dataset_json, self.__class__.__name__,
+                                        self.inference_allowed_mirroring_axes)
+
+        with multiprocessing.get_context("spawn").Pool(default_num_processes) as segmentation_export_pool:
+            worker_list = [i for i in segmentation_export_pool._pool]
+            validation_output_folder = join(self.output_folder, 'validation')
+            maybe_mkdir_p(validation_output_folder)
+
+            # we cannot use self.get_tr_and_val_datasets() here because we might be DDP and then we have to distribute
+            # the validation keys across the workers.
+            _, val_keys = self.do_split()
+            if self.is_ddp:
+                last_barrier_at_idx = len(val_keys) // dist.get_world_size() - 1
+
+                val_keys = val_keys[self.local_rank:: dist.get_world_size()]
+                # we cannot just have barriers all over the place because the number of keys each GPU receives can be
+                # different
+
+            dataset_val = self.dataset_class(self.preprocessed_dataset_folder, val_keys,
+                                             folder_with_segs_from_previous_stage=self.folder_with_segs_from_previous_stage)
+
+            next_stages = self.configuration_manager.next_stage_names
+
+            if next_stages is not None:
+                _ = [maybe_mkdir_p(join(self.output_folder_base, 'predicted_next_stage', n)) for n in next_stages]
+
+            results = []
+
+            for i, k in enumerate(dataset_val.identifiers):
+                proceed = not check_workers_alive_and_busy(segmentation_export_pool, worker_list, results,
+                                                           allowed_num_queued=2)
+                while not proceed:
+                    sleep(0.1)
+                    proceed = not check_workers_alive_and_busy(segmentation_export_pool, worker_list, results,
+                                                               allowed_num_queued=2)
+
+                self.print_to_log_file(f"predicting {k}")
+                data, _, seg_prev, properties, subtype = dataset_val.load_case(k)
+
+                # we do [:] to convert blosc2 to numpy
+                data = data[:]
+
+                if self.is_cascaded:
+                    seg_prev = seg_prev[:]
+                    data = np.vstack((data, convert_labelmap_to_one_hot(seg_prev, self.label_manager.foreground_labels,
+                                                                        output_dtype=data.dtype)))
+                with warnings.catch_warnings():
+                    # ignore 'The given NumPy array is not writable' warning
+                    warnings.simplefilter("ignore")
+                    data = torch.from_numpy(data)
+
+                self.print_to_log_file(f'{k}, shape {data.shape}, rank {self.local_rank}')
+                output_filename_truncated = join(validation_output_folder, k)
+                
+                print(data.shape)
+                # start time clock
+                start_time = time()
+                prediction, cls_pred = predictor.predict_sliding_window_return_logits(data)
+                end_time = time()
+                execution_time = end_time - start_time
+                total_exec_time += execution_time
+                prediction = prediction.cpu()
+                cls_pred = cls_pred.cpu()
+                print(f"Predicted class for {k}: {cls_pred}, GT: {subtype}")
+
+                # this needs to go into background processes
+                results.append(
+                    segmentation_export_pool.starmap_async(
+                        export_prediction_from_logits, (
+                            (prediction, properties, self.configuration_manager, self.plans_manager,
+                             self.dataset_json, output_filename_truncated, save_probabilities),
+                        )
+                    )
+                )
+                cls_preds.append(cls_pred)
+                cls_gt.append(subtype)
+                # for debug purposes
+                # export_prediction_from_logits(
+                #     prediction, properties, self.configuration_manager, self.plans_manager,
+                #      self.dataset_json, output_filename_truncated, save_probabilities
+                # )
+
+                # if needed, export the softmax prediction for the next stage
+                if next_stages is not None:
+                    for n in next_stages:
+                        next_stage_config_manager = self.plans_manager.get_configuration(n)
+                        expected_preprocessed_folder = join(nnUNet_preprocessed, self.plans_manager.dataset_name,
+                                                            next_stage_config_manager.data_identifier)
+                        # next stage may have a different dataset class, do not use self.dataset_class
+                        dataset_class = infer_dataset_class(expected_preprocessed_folder)
+
+                        try:
+                            # we do this so that we can use load_case and do not have to hard code how loading training cases is implemented
+                            tmp = dataset_class(expected_preprocessed_folder, [k])
+                            d, _, _, _ = tmp.load_case(k)
+                        except FileNotFoundError:
+                            self.print_to_log_file(
+                                f"Predicting next stage {n} failed for case {k} because the preprocessed file is missing! "
+                                f"Run the preprocessing for this configuration first!")
+                            continue
+
+                        target_shape = d.shape[1:]
+                        output_folder = join(self.output_folder_base, 'predicted_next_stage', n)
+                        output_file_truncated = join(output_folder, k)
+
+                        # resample_and_save(prediction, target_shape, output_file_truncated, self.plans_manager,
+                        #          self.configuration_manager,
+                        #          properties,
+                        #          self.dataset_json,
+                        #          default_num_processes,
+                        #          dataset_class)
+                        results.append(segmentation_export_pool.starmap_async(
+                            resample_and_save, (
+                                (prediction, target_shape, output_file_truncated, self.plans_manager,
+                                 self.configuration_manager,
+                                 properties,
+                                 self.dataset_json,
+                                 default_num_processes,
+                                 dataset_class),
+                            )
+                        ))
+                # if we don't barrier from time to time we will get nccl timeouts for large datasets. Yuck.
+                if self.is_ddp and i < last_barrier_at_idx and (i + 1) % 20 == 0:
+                    dist.barrier()
+
+            _ = [r.get() for r in results]
+
+        if self.is_ddp:
+            dist.barrier()
+
+        if self.local_rank == 0:
+            metrics = compute_metrics_on_folder(join(self.preprocessed_dataset_folder_base, 'gt_segmentations'),
+                                                validation_output_folder,
+                                                join(validation_output_folder, 'summary.json'),
+                                                self.plans_manager.image_reader_writer_class(),
+                                                self.dataset_json["file_ending"],
+                                                self.label_manager.foreground_regions if self.label_manager.has_regions else
+                                                self.label_manager.foreground_labels,
+                                                self.label_manager.ignore_label, chill=True,
+                                                num_processes=default_num_processes * dist.get_world_size() if
+                                                self.is_ddp else default_num_processes)
+            
+            acc = accuracy_score(cls_gt, cls_preds)
+            prec, rec, f1, _ = precision_recall_fscore_support(cls_gt, cls_preds, average='macro', zero_division=0)
+            print("Classification Metrics:")
+            print(f"  Accuracy: {acc:.4f}")
+            print(f"  Precision: {prec:.4f}")
+            print(f"  Recall: {rec:.4f}")
+            print(f"  F1-Score: {f1:.4f}")
+            print(f'{classification_report(cls_gt, cls_preds)}')
+
+            for label in metrics["mean"]:
+                self.logger.log_summary(f"final_val/class_{label}_dice", metrics["mean"][label]["Dice"])
+            self.logger.log_summary("final_val/foreground_dice", metrics['foreground_mean']["Dice"])
+            self.print_to_log_file("Validation complete", also_print_to_console=True)
+            self.print_to_log_file("Mean Validation Dice: ", (metrics['foreground_mean']["Dice"]),
+                                   also_print_to_console=True)
+
+        self.set_deep_supervision_enabled(True)
+        compute_gaussian.cache_clear()
+        
+        print(f"Total execution time for validation: {total_exec_time} s")
+                
+
+        
+
+if __name__ == "__main__":
+    # print params in ResidualEncoderUNet
+    n_stages = 6
+    network = ResidualEncoderUNet(
+        input_channels=1,
+        n_stages=n_stages,
+        features_per_stage=[32, 64, 128, 256, 320, 320],
+        conv_op=torch.nn.Conv3d,
+        kernel_sizes=[[3, 3, 3] for _ in range(n_stages)],
+        strides=[[1, 1, 1], [2, 2, 2], [2, 2, 2], [2, 2, 2], [2, 2, 2], [2, 2, 2]],
+        n_blocks_per_stage=[1, 3, 4, 6, 6, 6],
+        num_classes=320,
+        n_conv_per_stage_decoder=[1, 1, 1, 1, 1],
+        conv_bias=True,
+        norm_op=torch.nn.InstanceNorm3d,
+        norm_op_kwargs={"eps": 1e-5, "affine": True},
+        nonlin=torch.nn.LeakyReLU,
+        nonlin_kwargs={"inplace": True},
+        deep_supervision=True,
+    )

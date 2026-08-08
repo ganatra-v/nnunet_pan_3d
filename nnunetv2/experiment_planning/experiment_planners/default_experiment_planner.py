@@ -538,6 +538,12 @@ class ExperimentPlanner(object):
 
         self.plans = plans
         self.save_plans(plans)
+
+        if isfile(join(self.raw_dataset_folder, 'subtypes.json')):
+            shutil.copy(join(self.raw_dataset_folder, 'subtypes.json'),
+                        join(nnUNet_preprocessed, self.dataset_name, 'subtypes.json'))
+        
+
         return plans
 
     def save_plans(self, plans):

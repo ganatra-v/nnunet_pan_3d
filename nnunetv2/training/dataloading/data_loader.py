@@ -156,6 +156,7 @@ class nnUNetDataLoader(DataLoader):
         # preallocate output tensors in final patch size and write transformed samples directly
         data_all = None
         seg_all = None
+        subtype_all = None
 
         with torch.no_grad():
             with threadpool_limits(limits=1, user_api=None):
@@ -164,7 +165,7 @@ class nnUNetDataLoader(DataLoader):
                     # (Lung for example)
                     force_fg = self.get_do_oversample(j)
 
-                    data, seg, seg_prev, properties = self._data.load_case(i)
+                    data, seg, seg_prev, properties, subtype = self._data.load_case(i)
 
                     # If we are doing the cascade then the segmentation from the previous stage will already have been loaded by
                     # self._data.load_case(i) (see nnUNetDataset.load_case)
@@ -204,6 +205,14 @@ class nnUNetDataLoader(DataLoader):
                         if seg_all is None:
                             seg_all = torch.empty((self.batch_size, *seg_sample.shape), dtype=seg_sample.dtype)
                         seg_all[j] = seg_sample
+
+                    if subtype is not None:
+                        if subtype_all is None:
+                            subtype_all = torch.empty((self.batch_size,), dtype=torch.int64)
+                        subtype_all[j] = torch.tensor(subtype, dtype=torch.int64) if subtype is not None else torch.tensor(None, dtype=torch.int64)
+                    
+        return {'data': data_all, 'target': seg_all, 'keys': selected_keys, 'subtype': subtype_all}
+
         return {'data': data_all, 'target': seg_all, 'keys': selected_keys}
 
 

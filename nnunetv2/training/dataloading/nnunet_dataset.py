@@ -6,7 +6,10 @@ from typing import Optional, Sequence, Tuple
 
 import blosc2
 import numpy as np
-from batchgenerators.utilities.file_and_folder_operations import join, load_pickle, isfile, write_pickle, subfiles
+from batchgenerators.utilities.file_and_folder_operations import join, load_pickle, isfile, write_pickle, subfiles, load_json
+
+# import nnunet preprocessed path
+from nnunetv2.paths import nnUNet_preprocessed
 
 from nnunetv2.configuration import default_num_processes
 from nnunetv2.training.dataloading.utils import unpack_dataset
@@ -312,6 +315,15 @@ class nnUNetDatasetBlosc2(nnUNetBaseDataset):
         # mmap does not work with Windows -> https://github.com/MIC-DKFZ/nnUNet/issues/2723
         self.mmap_kwargs = {} if os.name == "nt" else {'mmap_mode': 'r'}
 
+        
+        # load classification labels if they exist
+        print(f"Looking for subtypes.json in {folder}...")
+        self.subtypes = None
+        if isfile(join(folder, 'subtypes.json')):
+            print(f"Found subtypes.json in {folder}. Loading classification labels...")
+            self.subtypes = load_json(join(folder, 'subtypes.json'))
+
+
     def __getitem__(self, identifier):
         return self.load_case(identifier)
 
@@ -333,7 +345,8 @@ class nnUNetDatasetBlosc2(nnUNetBaseDataset):
             seg_prev = None
 
         properties = load_pickle(join(self.source_folder, identifier + '.pkl'))
-        return data, seg, seg_prev, properties
+        subtype = self.subtypes[identifier] if self.subtypes is not None else None
+        return data, seg, seg_prev, properties, subtype
 
     @staticmethod
     def _select_filter(arr: np.ndarray, blocks, chunks, codec, clevel) -> "blosc2.Filter":
@@ -484,6 +497,8 @@ def infer_dataset_class(folder: str) -> Union[Type[nnUNetDatasetBlosc2], Type[nn
         file_endings.remove('pkl')
     if 'npy' in file_endings:
         file_endings.remove('npy')
+    if 'json' in file_endings:
+        file_endings.remove('json')
     assert len(file_endings) == 1, (f'Found more than one file ending in the folder {folder}. '
                                     f'Unable to infer nnUNetDataset variant!')
     return file_ending_dataset_mapping[list(file_endings)[0]]
